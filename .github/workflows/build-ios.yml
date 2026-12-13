@@ -1,0 +1,89 @@
+name: Build iOS IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+jobs:
+  build:
+    runs-on: macos-14
+    timeout-minutes: 40
+
+    steps:
+      - name: 取得仓库内容
+        uses: actions/checkout@v4
+
+      - name: 准备工程（如果只上传了 zip 就自动解压）
+        id: prep
+        shell: bash
+        run: |
+          set -e
+          xcodebuild -version
+          if ! find . -maxdepth 2 -name project.yml -not -path "./.git/*" | head -1 | grep -q .; then
+            echo "根目录没有 project.yml，尝试解压 zip..."
+            for z in *.zip; do
+              if [ -f "$z" ]; then
+                echo "解压 $z"
+                unzip -q -o "$z" -d src
+              fi
+            done
+          fi
+          ROOT=$(dirname "$(find . -name project.yml -not -path "./.git/*" -not -path "./src/*/src/*" | head -1)")
+          if [ -z "$ROOT" ]; then
+            echo "没有找到 project.yml，无法继续"
+            exit 1
+          fi
+          echo "工程目录: $ROOT"
+          ls -la "$ROOT"
+          echo "root=$ROOT" >> "$GITHUB_OUTPUT"
+
+      - name: 安装 xcodegen
+        run: brew install xcodegen
+
+      - name: 生成 Xcode 工程
+        working-directory: ${{ steps.prep.outputs.root }}
+        run: xcodegen generate && xcodebuild -list -project MaomaoProxy.xcodeproj
+
+      - name: 编译（不签名）
+        working-directory: ${{ steps.prep.outputs.root }}
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project MaomaoProxy.xcodeproj \
+            -scheme MaomaoProxy \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath ./build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGN_ENTITLEMENTS="" \
+            build
+
+      - name: 打包成 ipa
+        working-directory: ${{ steps.prep.outputs.root }}
+        run: |
+          set -e
+          APP=$(find ./build/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" | head -1)
+          if [ -z "$APP" ]; then
+            echo "没有找到编译产物 .app"
+            ls -R ./build/Build/Products | head -50
+            exit 1
+          fi
+          echo "找到: $APP"
+          rm -rf out && mkdir -p out/Payload
+          cp -R "$APP" out/Payload/
+          cd out
+          zip -qry ../MaomaoProxy-unsigned.ipa Payload
+          cd ..
+          ls -lh MaomaoProxy-unsigned.ipa
+          unzip -l MaomaoProxy-unsigned.ipa | head -20
+
+      - name: 上传 ipa 成品
+        uses: actions/upload-artifact@v4
+        with:
+          name: MaomaoProxy-unsigned-ipa
+          path: "**/MaomaoProxy-unsigned.ipa"
+          retention-days: 30
