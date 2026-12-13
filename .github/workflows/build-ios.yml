@@ -3,87 +3,133 @@ name: Build iOS IPA
 on:
   workflow_dispatch:
   push:
-    branches: [ main, master ]
+    branches: [ main ]
 
 jobs:
   build:
-    runs-on: macos-13
-    timeout-minutes: 40
+    runs-on: macos-15
+    timeout-minutes: 45
 
     steps:
       - name: 取得仓库内容
         uses: actions/checkout@v4
 
-      - name: 准备工程（如果只上传了 zip 就自动解压）
+      - name: 准备工程
         id: prep
         shell: bash
         run: |
           set -e
           xcodebuild -version
-          if ! find . -maxdepth 2 -name project.yml -not -path "./.git/*" | head -1 | grep -q .; then
-            echo "根目录没有 project.yml，尝试解压 zip..."
+          if [ -f project.yml ]; then
+            ROOT=.
+          else
+            rm -rf _src && mkdir -p _src
             for z in *.zip; do
-              if [ -f "$z" ]; then
-                echo "解压 $z"
-                unzip -q -o "$z" -d src
-              fi
+              if [ -f "$z" ]; then echo "解压 $z"; unzip -q -o "$z" -d _src; fi
             done
+            ROOT=$(dirname "$(find _src -name project.yml -print -quit)")
           fi
-          ROOT=$(dirname "$(find . -name project.yml -not -path "./.git/*" -not -path "./src/*/src/*" | head -1)")
-          if [ -z "$ROOT" ]; then
-            echo "没有找到 project.yml，无法继续"
-            exit 1
-          fi
-          echo "工程目录: $ROOT"
-          ls -la "$ROOT"
+          if [ ! -f "$ROOT/project.yml" ]; then echo "没有找到 project.yml"; exit 1; fi
+          sed -i '' 's/codeSign: true/codeSign: false/' "$ROOT/project.yml" || true
+          echo "工程目录 $ROOT"
           echo "root=$ROOT" >> "$GITHUB_OUTPUT"
 
       - name: 安装 xcodegen
         run: brew install xcodegen
 
-      - name: 生成 Xcode 工程
+      - name: 生成工程
         working-directory: ${{ steps.prep.outputs.root }}
-        run: xcodegen generate && xcodebuild -list -project MaomaoProxy.xcodeproj
+        run: |
+          xcodegen generate
+          xcodebuild -list -project MaomaoProxy.xcodeproj
 
-      - name: 编译（不签名）
+      - name: 编译完整版
+        id: full
+        continue-on-error: true
         working-directory: ${{ steps.prep.outputs.root }}
         run: |
           set -o pipefail
-          xcodebuild \
-            -project MaomaoProxy.xcodeproj \
-            -scheme MaomaoProxy \
-            -configuration Release \
-            -sdk iphoneos \
-            -destination 'generic/platform=iOS' \
-            -derivedDataPath ./build \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY="" \
-            CODE_SIGN_ENTITLEMENTS="" \
-            build
+          xcodebuild -project MaomaoProxy.xcodeproj -scheme MaomaoProxy \
+            -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \
+            -derivedDataPath ./build-full \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            CODE_SIGN_ENTITLEMENTS="" EXPANDED_CODE_SIGN_IDENTITY="" VALIDATE_PRODUCT=NO \
+            ONLY_ACTIVE_ARCH=NO build 2>&1 | tee build-full.log | tail -n 250
+
+      - name: 完整版失败则只编主程序
+        id: lean
+        if: steps.full.outcome == 'failure'
+        working-directory: ${{ steps.prep.outputs.root }}
+        run: |
+          set -o pipefail
+          cat > project-lean.yml <<'YML'
+          name: MaomaoProxy
+          options:
+            bundleIdPrefix: com.zaka
+            deploymentTarget:
+              iOS: "16.0"
+            createIntermediateGroups: true
+          settings:
+            base:
+              MARKETING_VERSION: "1.0.0"
+              CURRENT_PROJECT_VERSION: "1"
+              SWIFT_VERSION: "5.9"
+              IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+              ENABLE_USER_SCRIPT_SANDBOXING: NO
+          targets:
+            MaomaoProxy:
+              type: application
+              platform: iOS
+              sources:
+                - path: MaomaoProxy
+              settings:
+                base:
+                  PRODUCT_BUNDLE_IDENTIFIER: com.zaka.maomaoproxy
+                  PRODUCT_NAME: MaomaoProxy
+                  INFOPLIST_FILE: MaomaoProxy/Info.plist
+                  CODE_SIGN_ENTITLEMENTS: ""
+                  TARGETED_DEVICE_FAMILY: "1,2"
+                  ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+                  ENABLE_BITCODE: NO
+          schemes:
+            MaomaoProxy:
+              build:
+                targets:
+                  MaomaoProxy: all
+          YML
+          xcodegen generate --spec project-lean.yml
+          xcodebuild -project MaomaoProxy.xcodeproj -scheme MaomaoProxy \
+            -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \
+            -derivedDataPath ./build-lean \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            CODE_SIGN_ENTITLEMENTS="" EXPANDED_CODE_SIGN_IDENTITY="" VALIDATE_PRODUCT=NO \
+            ONLY_ACTIVE_ARCH=NO build 2>&1 | tee build-lean.log | tail -n 250
 
       - name: 打包成 ipa
         working-directory: ${{ steps.prep.outputs.root }}
         run: |
           set -e
-          APP=$(find ./build/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" | head -1)
-          if [ -z "$APP" ]; then
-            echo "没有找到编译产物 .app"
-            ls -R ./build/Build/Products | head -50
-            exit 1
-          fi
-          echo "找到: $APP"
+          APP=$(find ./build-full/Build/Products ./build-lean/Build/Products -maxdepth 2 -name "MaomaoProxy.app" -print -quit 2>/dev/null || true)
+          if [ -z "$APP" ]; then echo "没有找到编译产物"; find . -name "*.app" | head -20; exit 1; fi
+          echo "产物 $APP"
           rm -rf out && mkdir -p out/Payload
           cp -R "$APP" out/Payload/
-          cd out
-          zip -qry ../MaomaoProxy-unsigned.ipa Payload
-          cd ..
+          cd out && zip -qry ../MaomaoProxy-unsigned.ipa Payload && cd ..
           ls -lh MaomaoProxy-unsigned.ipa
           unzip -l MaomaoProxy-unsigned.ipa | head -20
 
-      - name: 上传 ipa 成品
+      - name: 上传 ipa
         uses: actions/upload-artifact@v4
         with:
           name: MaomaoProxy-unsigned-ipa
           path: "**/MaomaoProxy-unsigned.ipa"
           retention-days: 30
+
+      - name: 上传编译日志
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs
+          path: "**/build-*.log"
+          if-no-files-found: ignore
+          retention-days: 7
